@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-acp` lets trusted programs automate persistent DeepSeek Harness agents through the standard [ACP](https://agentclientprotocol.com): create or resume sessions, select a model and reasoning effort, attach MCP servers, submit or cancel work, receive semantic updates, and close sessions independently. Choose it for out-of-process subagents, test runners, and scripted controllers; it intentionally omits DSH-specific presentation data and interactive UI features. Persistence supports listing, resuming, and closing sessions across process restarts, but deletion, forks, transcript replay, and additional directories are unsupported. Run `pnpm dsh --profile acp` to start the server; use `dsh-subagent-acp` as the repository client.
+`dsh-acp` lets trusted programs automate persistent DeepSeek Harness agents through the standard [ACP](https://agentclientprotocol.com): create or resume sessions, select a model and reasoning effort, attach MCP servers, submit or cancel work, receive semantic updates, and close sessions independently. Choose it for out-of-process subagents, test runners, and scripted controllers; it intentionally omits DSH-specific presentation data and interactive UI features. ACP v1 supports listing, resuming, and closing persisted sessions across restarts. The opt-in ACP v2 preview can also replay text conversations from the start. Run `pnpm dsh --profile acp` to start the server; use `dsh-subagent-acp` as the repository client.
 
 ## Table of Contents
 
@@ -29,7 +29,7 @@ Use this package when a script, test runner, or another harness needs to run age
 
 ### When to choose it
 
-Choose it when automation should own the interaction: an out-of-process subagent, test runner, or scripted controller that manages persistent sessions, tools, model selection, and permissions. Avoid it when a human needs DSH-specific presentation cards, plans, titles, todos, terminal views, or elicitation; this server intentionally exposes only the standard ACP v1 surface.
+Choose it when automation should own the interaction: an out-of-process subagent, test runner, or scripted controller that manages persistent sessions, tools, model selection, and permissions. Avoid it when a human needs DSH-specific presentation cards, plans, titles, todos, terminal views, or elicitation. The server defaults to ACP v1.
 
 ### Minimal configuration
 
@@ -47,6 +47,24 @@ Every session the server creates uses the provider and model configured here. Bo
 | `provider` | — | Provider route for every session's agent |
 | `model` | — | Model for every session's agent |
 | `sessionListPageSize` | `100` | Maximum summaries returned in one `session/list` page |
+| `protocolV2` | `false` | Enable negotiation of the text-focused ACP v2 preview alongside ACP v1 |
+| `cursorSigningKeyFile` | — | Absolute path in persistent storage to enable native ACP v2 cursors |
+
+The v2 preview accepts text and resource links. It stores the original typed blocks alongside the model's text rendering on the native user message. The renderer leaves resource links as references to their URIs. A keyed resource-bearing retry must match the retained ordered blocks before the bridge returns the original message ID. Older entries without typed blocks only certify text retries. A retained typed inbox admission without a committed user message returns `dsh_prompt_dispatch_unknown` and prevents a second enqueue. The initialize response advertises `keyedTextPrompts` and `keyedResourceLinkPrompts` under `_meta["nymph.ai/fabric"]`. `session/resume` with `replayFrom: { "type": "start" }` replays the conversation and tool updates. Image prompts and client MCP setup remain outside the v2 preview.
+
+A recorded tool call appears as pending. A linked result supplies completed, failed, or cancelled status and the recorded output. The ACP tool ID names the native call sequence, and the provider's tool ID is available in `_meta["nymph.ai/fabric"].nativeToolCallId`. Live output and retained replay use the same IDs. Tool records without a correlated result retain their pending status. A missing result attachment leaves the status and available output intact, with a `toolOutputPartial` metadata flag.
+
+An exact tool call waiting for ACP approval advertises `capabilities.cancel`. `tool_call/cancel` withdraws that pending permission request and the native tool settles without dispatching its body. Native cancellation also withdraws the outgoing permission request. The bridge removes this per-call capability when approval settles. Once the tool starts executing, this method is unavailable.
+
+The v2 preview also advertises `_meta.steering.supported` and `_meta["nymph.ai/fabric"].keyedTextSteering`. Send text or resource links via `_session/steering` with `_meta.steering.idempotencyKey` and `idleBehavior: "promptRequired"`. The existing turn owns the input and the bridge replies after its native user message is durable. An idle session returns `promptRequired` without starting work, and a retained receipt is reusable after restart.
+
+With `cursorSigningKeyFile`, the v2 bridge announces a signed cursor after each retained tool-free assistant message. `session/fork` copies the native event prefix through that message. To replay the suffix of a detached session, use `replayFrom: { "type": "_fabric_cursor", "cursorId": "…" }`. Resuming at the tip emits `replay_complete` with no history. Other anchor types and invalid or cross-session cursor IDs return `-32602`.
+
+An explicit v2 replay restores read-only first-level associations for selected, settled local children that the parent catalog and child header both identify. The bridge announces each child, replays its own retained user and assistant messages, and sends that child its own `replay_complete`. Inherited fork history and runtime-generated delegation context stay out of the child transcript. A missing or mismatched selected child returns `dsh_child_history_unavailable` before replay begins.
+
+While a directly owned in-process child runs a native turn, its parent association grants `capabilities.cancel`. Send `session/cancel` with that child's ID to interrupt that turn. The bridge reports cancelled idle only after the same turn records an ancestor interruption and the child becomes idle. The capability is withdrawn at idle; detached roots and retained replay grant no live control.
+
+ACP v2 holds new prompt requests in arrival order while the preceding prompt and its descendants settle. A retained keyed receipt is returned during foreground work. Cancelling or closing the parent rejects held, uninserted requests with `-32800`. Close waits for the parent's own native descendants to stop and flush before responding.
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-acp) is the exhaustive source for every accepted field and its JSDoc.
 
@@ -74,6 +92,8 @@ One connection can run several sessions at once, each independent. The calls a c
 | `session/request_permission` | A permission prompt with one-shot allow/reject choices; your client can answer automatically. |
 
 Session listing and resume admit ordinary forks, including historical logs with `parentSession`; `origin: subagent` remains excluded.
+
+For ACP v2, operators can configure `channelReplyMcp` with an absolute `world-mcp-channel-reply` executable and an authenticated fabd socket. A client can attach that single stdio server on `session/resume` with arguments that name the configured socket, resumed session, source, and event, and with the delegated reply key and owner-hello flag. The native Agent owns the MCP tool until close. Every delivery still requires the event's authorized return route.
 
 A prompt remains in flight while managed descendants run, while their results trigger later root turns, and while committed output drains. Root work accepted during that output drain joins the same activity interval before completion. Its completion includes the latest root stop reason and any assistant output delivery failure; only the original prompt turn pins the model selection captured at admission. Cancellation stops the root activity present at that call and waits for that activity and its queued output. Later child messages may start autonomous work and do not delay the cancelled response; the session remains available for later prompts. Idle descendants with parked inbox messages remain resident but do not delay prompt completion. Closing the session also drains its descendants.
 
