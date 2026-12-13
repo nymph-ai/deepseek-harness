@@ -2,6 +2,7 @@
 
 import type {} from '@deepseek-ai/dsh-fs'
 import type { Context } from '@deepseek-ai/cordis'
+import { createHash } from 'node:crypto'
 import {
   RequestError,
   type McpServer,
@@ -11,14 +12,17 @@ import {
   type SessionNotification,
   type StopReason,
 } from '@agentclientprotocol/sdk'
-import type { Agent, AgentHandle, AgentOptions, AgentStatus } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, AgentStatus, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, errorChain, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createUserMessage, errorChain, type MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { type Session, type SessionEvent, type SessionId, type TurnEndReason } from '@deepseek-ai/dsh-session'
 import { AcpContentError, admitAcpPrompt } from './content.ts'
 import { turnEndToStopReason } from './codec.ts'
 import { mountAcpMcpServers } from './mcp.ts'
 import { AcpModelControl } from './model-control.ts'
+import { matchPromptContent } from './prompt-content.ts'
 import { assistantUpdates, toolCallUpdate, toolResultUpdate } from './updates.ts'
 
 /** Subagent completion and teardown without depending on the subagent package. */
@@ -41,6 +45,11 @@ interface AcpSessionBuildOptions {
 /** Fresh ACP session construction inputs. */
 export interface CreateAcpSessionOptions extends AcpSessionBuildOptions {
   sessionId: SessionId
+  /** Exact native inherited history and source reference for a fork. */
+  fork?: {
+    seed: readonly SessionEvent[]
+    parentSource: NonNullable<CreateAgentOptions['parentSource']>
+  }
 }
 
 /** Persisted ACP session construction inputs. */
@@ -63,6 +72,12 @@ interface InflightPrompt {
   settlementStarted: boolean
   outputError: Error | undefined
   agentError: Error | undefined
+  keyed: {
+    id: MessageId
+    clientContent: UserMessage['clientContent']
+    committed: boolean
+    durable: PromiseWithResolvers<void>
+  } | undefined
 }
 
 /** Standard invalid-parameter failure with protocol-safe detail. */
@@ -97,6 +112,9 @@ export class AcpSession {
   private outputTail = Promise.resolve()
   private inflight: InflightPrompt | undefined
   private closing: Promise<void> | undefined
+  private readonly keyedInputs = new Map<MessageId, Promise<{ messageId: string } | undefined>>()
+  private readonly heldPrompts = new Map<AbortController, Promise<{ messageId: string }>>()
+  private foregroundTail = Promise.resolve()
 
   private constructor(
     private readonly ctx: Context,
@@ -122,7 +140,12 @@ export class AcpSession {
     const cwd = fs === undefined ? options.cwd : fs.processPath(await fs.resolve(options.cwd, { signal: options.signal }))
     const handle = await ctx.agents.create({
       sessionId: options.sessionId,
-      meta: { cwd },
+      meta: { cwd, ...options.fork === undefined ? {} : { isSeeded: true, parentSession: options.fork.parentSource.sessionId } },
+      ...options.fork === undefined ? {} : {
+        seed: options.fork.seed,
+        parentSource: options.fork.parentSource,
+        inheritedEventCount: options.fork.parentSource.endSeq,
+      },
       agentOptions: options.agentOptions,
       signal: options.signal,
       setup: agentCtx => composeAgent(agentCtx, options),
@@ -164,6 +187,11 @@ export class AcpSession {
    */
   ownsSession(session: Session): boolean {
     return this.agent.session === session
+  }
+
+  /** Whether this root still admits child control. */
+  get isOpen(): boolean {
+    return this.closing === undefined
   }
 
   /**
@@ -218,12 +246,14 @@ export class AcpSession {
    * @param params - standard ACP prompt request for this session.
    * @param imageEnabled - connection capability advertised at initialization.
    * @param requestSignal - JSON-RPC request cancellation signal.
+   * @param keyed - optional native message identity and its durability signal.
    * @returns the correlated standard stop reason after ordered updates drain.
    */
   async prompt(
     params: PromptRequest,
     imageEnabled: boolean,
     requestSignal?: AbortSignal,
+    keyed?: InflightPrompt['keyed'],
   ): Promise<PromptResponse> {
     this.assertActive()
     if (this.inflight !== undefined) throw invalidParams('a prompt is already in flight for this session')
@@ -245,6 +275,7 @@ export class AcpSession {
       settlementStarted: false,
       outputError: undefined,
       agentError: undefined,
+      keyed,
     }
     this.inflight = inflight
     const onRequestAbort = (): void => { this.cancelPrompt('ACP prompt request cancelled') }
@@ -269,10 +300,12 @@ export class AcpSession {
         if (this.ctx.agents.get(this.agent.id) !== this.agent) {
           throw internalError('prompt was not queued: the agent was disposed outside the bridge')
         }
-        const message = createUserMessage({
+        const native = createUserMessage({
           content,
           source: { kind: 'user' },
+          ...(keyed?.clientContent !== undefined ? { clientContent: keyed.clientContent } : {}),
         })
+        const message = keyed === undefined ? native : Object.freeze({ ...native, id: keyed.id })
         inflight.messageId = message.id
         inflight.messageQueued = true
         try {
@@ -309,8 +342,167 @@ export class AcpSession {
     }
   }
 
+  /**
+   * Acknowledge native insertion separately from foreground settlement.
+   * @param params - the prompt and the session that owns it.
+   * @param key - idempotency key scoped to this native session.
+   * @param imageEnabled - connection capability used during prompt admission.
+   * @param persistence - durable session history used to resolve retained retries.
+   * @param signal - JSON-RPC request cancellation signal.
+   * @param clientContent - original ACP blocks attached to resource-bearing native prompts.
+   * @param onSettled - optional callback for foreground completion of a newly inserted prompt.
+   * @returns the stable receipt for a retained or newly persisted user message.
+   */
+  async promptWithId(
+    params: PromptRequest,
+    key: string,
+    imageEnabled: boolean,
+    persistence: SessionPersistence,
+    signal: AbortSignal,
+    clientContent: UserMessage['clientContent'],
+    onSettled?: (reason: StopReason | 'error') => void,
+  ): Promise<{ messageId: string }> {
+    this.assertActive()
+    const id = this.keyedMessageId(key)
+    const pending = this.keyedInputs.get(id)
+    if (pending !== undefined) {
+      const receipt = await pending
+      if (receipt !== undefined) {
+        if (!await this.hasRetainedInput(id, persistence, signal, clientContent)) throw internalError('the native prompt was not retained')
+        return receipt
+      }
+      return this.promptWithId(params, key, imageEnabled, persistence, signal, clientContent, onSettled)
+    }
+    const previous = this.foregroundTail
+    const released = Promise.withResolvers<void>()
+    this.foregroundTail = previous.then(() => released.promise)
+    const hold = new AbortController()
+    const heldSignal = AbortSignal.any([signal, hold.signal])
+    const queued = this.submitKeyed(id, async () => {
+      const cancelled = Promise.withResolvers<never>()
+      const onAbort = (): void => { cancelled.reject(RequestError.requestCancelled()) }
+      const assertNotCancelled = (): void => {
+        if (heldSignal.aborted) throw RequestError.requestCancelled()
+      }
+      heldSignal.addEventListener('abort', onAbort, { once: true })
+      let started = false
+      try {
+        assertNotCancelled()
+        // Retained receipts can resolve while foreground work is active. New
+        // input waits in its arrival slot until the prior prompt settles.
+        if (await Promise.race([this.hasRetainedInput(id, persistence, heldSignal, clientContent), cancelled.promise])) {
+          return { messageId: id }
+        }
+        await Promise.race([previous, cancelled.promise])
+        do {
+          await Promise.race([this.agent.whenIdle(), cancelled.promise])
+        } while (this.agent.status !== 'idle')
+        assertNotCancelled()
+        this.heldPrompts.delete(hold)
+        started = true
+        const keyed = { id, clientContent, committed: false, durable: Promise.withResolvers<void>() }
+        void this.prompt(params, imageEnabled, signal, keyed).then(({ stopReason }) => {
+          if (keyed.committed) onSettled?.(stopReason)
+          if (keyed.committed) return
+          keyed.durable.reject(stopReason === 'cancelled'
+            ? RequestError.requestCancelled()
+            : internalError('the prompt settled before a native user message was committed'))
+        }, (error: unknown) => {
+          if (keyed.committed) onSettled?.('error')
+          if (!keyed.committed) keyed.durable.reject(error)
+        }).finally(released.resolve)
+        await keyed.durable.promise
+        return { messageId: id }
+      } finally {
+        heldSignal.removeEventListener('abort', onAbort)
+        if (!started) released.resolve()
+      }
+    }).finally(() => { this.heldPrompts.delete(hold) })
+    this.heldPrompts.set(hold, queued)
+    return queued
+  }
+
+  /**
+   * Deliver input to the accepting native turn and wait for its durable message.
+   * @param params - the steering content and the session that owns it.
+   * @param key - idempotency key scoped to this native session.
+   * @param persistence - durable history for retained retries.
+   * @param signal - JSON-RPC request cancellation before turn admission.
+   * @returns the retained receipt, or undefined when the turn did not accept input.
+   */
+  async steerWithId(
+    params: PromptRequest,
+    key: string,
+    persistence: SessionPersistence,
+    signal: AbortSignal,
+  ): Promise<{ messageId: string } | undefined> {
+    this.assertActive()
+    const id = this.keyedMessageId(key)
+    const pending = this.keyedInputs.get(id)
+    if (pending !== undefined) {
+      const receipt = await pending
+      if (receipt !== undefined && !await this.hasRetainedInput(id, persistence, signal)) {
+        throw internalError('the native prompt was not retained')
+      }
+      return receipt
+    }
+    const inject = this.agent.runningTurnInjector?.()
+    return this.submitKeyed(id, async () => {
+      if (await this.hasRetainedInput(id, persistence, signal)) return { messageId: id }
+      if (inject === undefined) return undefined
+      const content = await admitAcpPrompt(this.ctx, this.agent.model.current(), params.prompt, false, signal)
+      signal.throwIfAborted()
+      const message = Object.freeze({ ...createUserMessage({ content, source: { kind: 'user' } }), id })
+      if (!await inject(message)) return undefined
+      if (!await this.ctx.sessions.flush(this.agent.session)) throw internalError('no session durability listener is available')
+      return { messageId: id }
+    })
+  }
+
+  private keyedMessageId(key: string): MessageId {
+    return brandString<MessageId>('acp-prompt-v2:' + createHash('sha256')
+      .update(JSON.stringify([this.agent.session.id, key])).digest('hex'))
+  }
+
+  private async hasRetainedInput(
+    id: MessageId, persistence: SessionPersistence, signal: AbortSignal, clientContent?: UserMessage['clientContent'],
+  ): Promise<boolean> {
+    signal.throwIfAborted()
+    const session = this.agent.session
+    if (!await this.ctx.sessions.flush(session)) throw internalError('no session durability listener is available')
+    signal.throwIfAborted()
+    const reader = await persistence.open(session.id, 'read', { signal })
+    try {
+      const { events } = await reader.read(0, undefined, { signal })
+      const event = events.find(event => event.type === 'user/message' && event.data.id === id)
+      if (event?.type === 'user/message') {
+        matchPromptContent(event.data.clientContent, clientContent)
+        return true
+      }
+      for (const event of events) {
+        if (event.type !== 'agent/inbox/spliced') continue
+        const admitted = event.data.inserted.find(message => message.id === id)
+        if (admitted === undefined || (admitted.clientContent === undefined && clientContent === undefined)) continue
+        matchPromptContent(admitted.clientContent, clientContent)
+        throw new RequestError(-32000, 'The native DeepSeek Harness inbox admitted this typed prompt before insertion.', {
+          kind: 'dsh_prompt_dispatch_unknown',
+        })
+      }
+      return false
+    } finally {
+      await reader.close()
+    }
+  }
+
+  private submitKeyed<T extends { messageId: string } | undefined>(id: MessageId, submit: () => Promise<T>): Promise<T> {
+    const pending = submit().finally(() => { this.keyedInputs.delete(id) })
+    this.keyedInputs.set(id, pending)
+    return pending
+  }
+
   /** Cancel the active prompt, or autonomous work when no ACP prompt exists. */
   cancel(): void {
+    void this.dropHeldPrompts()
     const inflight = this.inflight
     this.cancelPrompt('ACP prompt cancelled')
     if (inflight === undefined) this.agent.cancel({ kind: 'user' })
@@ -320,8 +512,17 @@ export class AcpSession {
    * Process one durable event and enqueue its standard ACP projections.
    * @param session - exact event-owning Session.
    * @param event - committed durable event.
+   * @param legacyTools - include tool updates from the v1 projection.
    */
-  onSessionEvent(session: Session, event: SessionEvent): void {
+  onSessionEvent(session: Session, event: SessionEvent, legacyTools = true): void {
+    const keyed = this.inflight?.keyed
+    if (keyed !== undefined && !keyed.committed && event.type === 'user/message' && event.data.id === keyed.id) {
+      keyed.committed = true
+      void Promise.resolve().then(async () => {
+        if (!await this.ctx.sessions.flush(session)) throw internalError('no session durability listener is available')
+        matchPromptContent(event.data.clientContent, keyed.clientContent)
+      }).then(keyed.durable.resolve, keyed.durable.reject)
+    }
     if (event.type === 'turn/start' && this.inflight?.turn !== undefined) {
       this.inflight.turn = event.data.turn
       this.inflight.endReason = undefined
@@ -340,7 +541,7 @@ export class AcpSession {
           if (inflight !== undefined) inflight.outputError ??= failure
           this.ctx.logger.warn(`acp: assistant output conversion failed: ${errorChain(error)}`)
         })
-      } else if (event.type === 'tool/call') {
+      } else if (legacyTools && event.type === 'tool/call') {
         const previous = this.outputTail
         this.outputTail = previous
           .then(() => this.notify({ sessionId: this.agent.session.id, update: toolCallUpdate(event) }))
@@ -349,7 +550,7 @@ export class AcpSession {
             this.ctx.logger.warn(`acp: tool-call update delivery failed: ${errorChain(error)}`)
           })
         /* v8 ignore stop */
-      } else if (event.type === 'tool/result') {
+      } else if (legacyTools && event.type === 'tool/result') {
         const previous = this.outputTail
         this.outputTail = previous
           .then(async () => this.notify({
@@ -420,9 +621,11 @@ export class AcpSession {
     this.closing = (async () => {
       const failures: unknown[] = []
       const inflight = this.inflight
+      const held = this.dropHeldPrompts()
       this.cancelPrompt(detail)
       if (inflight === undefined || !inflight.messageQueued) this.agent.cancel({ kind: 'user' })
       try {
+        await held
         await inflight?.admissionDone
         await this.agent.whenIdle()
         await this.outputTail
@@ -454,6 +657,12 @@ export class AcpSession {
       /* v8 ignore stop */
     })()
     return this.closing
+  }
+
+  private async dropHeldPrompts(): Promise<void> {
+    const held = [...this.heldPrompts]
+    for (const [controller] of held) controller.abort()
+    await Promise.allSettled(held.map(([, pending]) => pending))
   }
 
   private assertActive(): void {

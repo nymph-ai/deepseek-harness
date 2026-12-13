@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
+import * as v2 from 'acp-v2-sdk/experimental/v2/unstable'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AttachmentError } from '@deepseek-ai/dsh-attachment'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import type { ToolCallId, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type MessageId, type ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -32,6 +34,13 @@ function oneToolCall(): StreamChunk[] {
     },
     { type: 'finish', reason: { kind: 'tool-calls' } },
   ]
+}
+
+function makeV2Harness(persistenceRoot: string, script: StreamChunk[][] = [], cursors = false): Promise<BridgeHarness> {
+  return makeBridgeHarness({
+    script, persistenceRoot, connectV2: true,
+    config: { protocolV2: true, ...cursors ? { cursorSigningKeyFile: join(persistenceRoot, 'cursor-key') } : {} },
+  })
 }
 
 describe('automation-only ACP bridge', () => {
@@ -72,6 +81,252 @@ describe('automation-only ACP bridge', () => {
     expect(noStore.agentCapabilities?.promptCapabilities?.image).toBe(false)
   })
 
+  it('negotiates the opt-in ACP v2 preview and retains native prompt receipts across restart', async () => {
+    const persistenceRoot = await mkdtemp(join(tmpdir(), 'dsh-acp-v2-'))
+    const m = v2.methods.agent
+    const cwd = process.cwd()
+    const initialize = (client: v2.ClientContext) => client.request(m.initialize, {
+      protocolVersion: 2, info: { name: 'test', version: '0' },
+    })
+    try {
+      harness = await makeV2Harness(persistenceRoot, [textResponse('committed answer')])
+      const client = harness.v2Client!
+      await expect(initialize(client)).resolves.toMatchObject({
+        protocolVersion: 2, capabilities: { session: {} },
+        _meta: {
+          'nymph.ai/fabric': { keyedTextPrompts: true, keyedResourceLinkPrompts: true, keyedTextSteering: true },
+          steering: { supported: true },
+        },
+      })
+      const { sessionId } = await client.request(m.session.new, { cwd })
+      const params = { sessionId, idempotencyKey: 'keyed', prompt: [
+        { type: 'text' as const, text: 'retain me' },
+        { type: 'resource_link' as const, name: 'reference', uri: 'file:///fixture.txt', title: 'original',
+          _meta: { example: { frozen: true } } },
+      ] }
+      const receipt = await client.request(m.session.prompt, params)
+      await expect(client.request(m.session.prompt, params)).resolves.toEqual(receipt)
+      await vi.waitFor(() => { expect(harness?.v2Updates).toContainEqual({
+        sessionId, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+      }) })
+      const session = harness.ctx.agents.get(brandString<SessionId>(sessionId))!.session
+      const native = session.snapshotEvents().find(event => event.type === 'user/message' && event.data.id === receipt.messageId)
+      if (native?.type !== 'user/message' || native.data.clientContent === undefined) throw new Error('expected native typed input')
+      expect(JSON.parse(native.data.clientContent.json)).toEqual(params.prompt)
+      const unresolved = { ...params, idempotencyKey: 'interrupted-key' }
+      const hash = createHash('sha256').update(JSON.stringify([sessionId, unresolved.idempotencyKey])).digest('hex')
+      const incomplete = { ...native.data, id: brandString<MessageId>(`acp-prompt-v2:${hash}`) }
+      session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [incomplete] })
+      session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' })
+      session.append('user/message', createUserMessage({
+        source: { kind: 'system-prompt' },
+        content: [{ type: 'text', text: 'Internal model context' }],
+      }), { surfaceOp: 'append' })
+      expect(harness.adapter.requests).toHaveLength(1)
+      const messages = harness.v2Updates.map(({ update }) => update)
+        .filter(update => update.sessionUpdate === 'user_message' || update.sessionUpdate === 'agent_message')
+      expect(messages).toMatchObject([
+        { sessionUpdate: 'user_message', ...receipt, content: params.prompt },
+        { sessionUpdate: 'agent_message', content: [{ type: 'text', text: 'committed answer' }] },
+      ])
+      await harness.dispose()
+
+      harness = await makeV2Harness(persistenceRoot)
+      const reopened = harness.v2Client!
+      await initialize(reopened)
+      await reopened.request(m.session.resume, { sessionId, cwd, replayFrom: { type: 'start' } })
+      expect(harness.v2Updates.map(({ update }) => update)).toEqual([
+        ...messages, { sessionUpdate: 'replay_complete' }, { sessionUpdate: 'state_update', state: 'idle', stopReason: null },
+      ])
+      await expect(reopened.request(m.session.prompt, params)).resolves.toEqual(receipt)
+      await expect(reopened.request(m.session.prompt, { ...params, prompt: [...params.prompt].reverse() }))
+        .rejects.toMatchObject({ code: -32602 })
+      await expect(reopened.request(m.session.prompt, unresolved)).rejects.toMatchObject({
+        code: -32000, data: { kind: 'dsh_prompt_dispatch_unknown' },
+      })
+      expect(harness.adapter.requests).toHaveLength(0)
+    } finally {
+      await harness?.dispose()
+      harness = undefined
+      await rm(persistenceRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('inserts keyed steering into the captured native turn and reuses it cold without waking', async () => {
+    const persistenceRoot = await mkdtemp(join(tmpdir(), 'dsh-acp-v2-steering-'))
+    const m = v2.methods.agent
+    const cwd = process.cwd()
+    const initialize = (client: v2.ClientContext) => client.request(m.initialize, {
+      protocolVersion: 2, info: { name: 'tests', version: '0' },
+    })
+    const atBoundary = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const accepted = Promise.withResolvers<undefined>()
+    try {
+      harness = await makeV2Harness(persistenceRoot, [textResponse('first step'), textResponse('second step')])
+      const client = harness.v2Client!
+      await initialize(client)
+      const { sessionId } = await client.request(m.session.new, { cwd })
+      const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
+      const params = {
+        sessionId,
+        prompt: [{ type: 'text' as const, text: 'active input' }],
+        _meta: { steering: { idleBehavior: 'promptRequired', idempotencyKey: 'active-key' } },
+      }
+      const steer = () => client.request<{ outcome: string; messageId?: string }, typeof params>('_session/steering', params)
+      const refused = { outcome: 'promptRequired', reason: 'noRunningTurn' }
+      await expect(client.request('_session/steering', {
+        ...params, _meta: { steering: { idempotencyKey: '' } },
+      })).rejects.toMatchObject({ code: -32602 })
+      await expect(steer()).resolves.toEqual(refused)
+      expect(harness.adapter.requests).toHaveLength(0)
+      const stop = agent.ctx.on('agent/turn-stopping', async () => {
+        atBoundary.resolve(undefined)
+        await release.promise
+      })
+      const capture = agent.runningTurnInjector!.bind(agent)
+      vi.spyOn(agent, 'runningTurnInjector').mockImplementation(() => {
+        const inject = capture()
+        return inject === undefined ? undefined : (message) => {
+          const result = inject(message)
+          accepted.resolve(undefined)
+          return result
+        }
+      })
+      await client.request(m.session.prompt, { sessionId, prompt: [{ type: 'text', text: 'foreground' }] })
+      await atBoundary.promise
+      const insertion = steer()
+      const liveRetry = steer()
+      await accepted.promise
+      expect(harness.adapter.requests).toHaveLength(1)
+      release.resolve(undefined)
+      const receipt = await insertion
+      expect(receipt.outcome).toBe('injected')
+      expect(typeof receipt.messageId).toBe('string')
+      await expect(liveRetry).resolves.toEqual(receipt)
+      await agent.whenIdle()
+      stop()
+      await expect(steer()).resolves.toEqual(receipt)
+      expect(harness.adapter.requests).toHaveLength(2)
+      expect(harness.adapter.requests[1]?.messages.at(-1)?.content).toEqual([{ type: 'text', text: 'active input' }])
+      const reader = await harness.ctx.sessionPersistence.open(agent.session.id, 'read')
+      try {
+        const { events } = await reader.read()
+        expect(events.filter(event => event.type === 'turn/start')).toHaveLength(1)
+        expect(events.filter(event => event.type === 'user/message' && event.data.id === receipt.messageId)).toHaveLength(1)
+      } finally {
+        await reader.close()
+      }
+      await harness.dispose()
+
+      harness = await makeV2Harness(persistenceRoot)
+      const reopened = harness.v2Client!
+      await initialize(reopened)
+      await reopened.request(m.session.resume, { sessionId, cwd, replayFrom: { type: 'start' } })
+      await expect(reopened.request('_session/steering', params)).resolves.toEqual(receipt)
+      await expect(reopened.request('_session/steering', {
+        ...params, _meta: { steering: { idempotencyKey: 'different-idle-key' } },
+      })).resolves.toEqual(refused)
+      expect(harness.adapter.requests).toHaveLength(0)
+    } finally {
+      release.resolve(undefined)
+      await harness?.dispose()
+      harness = undefined
+      await rm(persistenceRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('replays and forks an exact retained tool-free assistant boundary without model calls', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-acp-cursors-'))
+    const cwd = process.cwd()
+    const m = v2.methods.agent
+    const initialize = (client: v2.ClientContext) => client.request(m.initialize, {
+      protocolVersion: 2, info: { name: 'cursor test', version: '0' },
+    })
+    try {
+      harness = await makeV2Harness(dir, [textResponse('first answer'), textResponse('second answer')], true)
+      const client = harness.v2Client!
+      await expect(initialize(client)).resolves.toMatchObject({
+        capabilities: { session: { fork: {} } },
+        _meta: { 'nymph.ai/fabric': { replayFromCursor: '_fabric_cursor' } },
+      })
+      const { sessionId } = await client.request(m.session.new, { cwd })
+      const id = brandString<SessionId>(sessionId)
+      const updates = () => harness!.v2Updates.filter(item => item.sessionId === sessionId).map(item => item.update)
+      for (const [index, text] of ['first prompt', 'second prompt'].entries()) {
+        await client.request(m.session.prompt, { sessionId, prompt: [{ type: 'text', text }] })
+        await vi.waitFor(() => {
+          expect(updates().filter(u => u.sessionUpdate === 'state_update' && u.state === 'idle')).toHaveLength(index + 1)
+        })
+      }
+      type Cursor = Extract<v2.SessionUpdate, { sessionUpdate: 'cursor_update' }>
+      type Message = Extract<v2.SessionUpdate, { sessionUpdate: 'user_message' | 'agent_message' }>
+      const cursors = updates().filter((u): u is Cursor => u.sessionUpdate === 'cursor_update')
+      const history = updates().filter((u): u is Message => u.sessionUpdate === 'user_message' || u.sessionUpdate === 'agent_message')
+      expect(cursors).toHaveLength(2)
+      expect(cursors[0]).toMatchObject({
+        anchor: { type: 'agent_message', messageId: history[1]?.messageId, position: 'after' },
+        capabilities: { fork: {} },
+      })
+      const firstCursor = cursors[0]!.cursorId
+      const { sessionId: forked } = await client.request(m.session.fork, { sessionId, cwd, cursorId: firstCursor })
+      const parent = await harness.ctx.sessionPersistence.open(id, 'read')
+      const child = await harness.ctx.sessionPersistence.open(brandString<SessionId>(forked), 'read')
+      try {
+        const { events } = await parent.read()
+        const firstAnswer = events.find(event => event.type === 'assistant/message')
+        expect(firstAnswer).toBeDefined()
+        expect(child.inheritedEventCount).toBe(firstAnswer!.seq + 1)
+        const { events: inherited } = await child.read()
+        expect(inherited.slice(0, child.inheritedEventCount)).toEqual(events.slice(0, firstAnswer!.seq + 1))
+        expect(inherited.slice(child.inheritedEventCount).map(event => event.type)).toEqual([
+          'session/end-seed', 'step/end', 'turn/end',
+        ])
+      } finally {
+        await child.close()
+        await parent.close()
+      }
+      expect(harness.adapter.requests).toHaveLength(2)
+      await harness.dispose()
+
+      harness = await makeV2Harness(dir, [], true)
+      const cold = harness.v2Client!
+      await initialize(cold)
+      await expect(cold.request(m.session.resume, {
+        sessionId: forked, cwd, replayFrom: { type: '_fabric_cursor', cursorId: firstCursor },
+      })).rejects.toMatchObject({ code: -32602 })
+      expect(harness.v2Updates).toEqual([])
+      const arrived = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'arrived before activation' }] })
+      const resume = harness.ctx.agents.resume.bind(harness.ctx.agents)
+      vi.spyOn(harness.ctx.agents, 'resume').mockImplementationOnce(async (options) => {
+        const handle = await resume(options)
+        handle.agent.session.append('user/message', arrived, { surfaceOp: 'append' })
+        return handle
+      })
+      await cold.request(m.session.resume, { sessionId, cwd, replayFrom: { type: '_fabric_cursor', cursorId: firstCursor } })
+      expect(updates()).toEqual([
+        ...history.slice(2), cursors[1],
+        { sessionUpdate: 'user_message', messageId: arrived.id, content: arrived.content }, { sessionUpdate: 'replay_complete' },
+        { sessionUpdate: 'state_update', state: 'idle', stopReason: null },
+      ])
+      await cold.request(m.session.resume, { sessionId: forked, cwd, replayFrom: { type: 'start' } })
+      const inherited = harness.v2Updates.filter(item => item.sessionId === forked).map(item => item.update)
+      expect(inherited.filter(u => u.sessionUpdate === 'user_message' || u.sessionUpdate === 'agent_message')).toEqual(history.slice(0, 2))
+      expect(harness.adapter.requests).toHaveLength(0)
+    } finally {
+      await harness?.dispose()
+      harness = undefined
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps ACP v1 available without the v2 feature marker when the preview is enabled', async () => {
+    harness = await makeBridgeHarness({ config: { protocolV2: true } })
+    const result = await harness.client.initialize({ protocolVersion: PROTOCOL_VERSION })
+    expect(result.protocolVersion).toBe(PROTOCOL_VERSION)
+    expect(result._meta?.['nymph.ai/fabric']).toBeUndefined()
+  })
+
   it('negotiates an unsupported version and accepts the required no-op authentication call', async () => {
     harness = await makeBridgeHarness()
     const response = await harness.client.initialize({ protocolVersion: 0, clientCapabilities: {} })
@@ -98,6 +353,37 @@ describe('automation-only ACP bridge', () => {
     if ('messageId' in harness.updates[0]!) expect(typeof harness.updates[0].messageId).toBe('string')
     expect(harness.ctx.agents.get(brandString<SessionId>(sessionId))?.session.header.cwd).toBe(process.cwd())
     expect(harness.adapter.requests[0]?.messages.at(-1)?.content).toEqual([{ type: 'text', text: 'say hello' }])
+  })
+
+  it('acknowledges a keyed input after durable insertion and reuses it on resume', async () => {
+    harness = await makeBridgeHarness({ script: ['hang'], config: { protocolV2: true }, connectV2: true })
+    const m = v2.methods.agent
+    const client = harness.v2Client!
+    await client.request(m.initialize, { protocolVersion: 2, info: { name: 'test', version: '0' } })
+    const { sessionId } = await client.request(m.session.new, { cwd: process.cwd() })
+    const params = { sessionId, idempotencyKey: 'key-1', prompt: [{ type: 'text' as const, text: 'retain this' }] }
+    const [first, duplicate] = await Promise.all([
+      client.request(m.session.prompt, params),
+      client.request(m.session.prompt, params),
+    ])
+    expect(duplicate).toEqual(first)
+    const stored = await harness.ctx.sessionPersistence.open(brandString<SessionId>(sessionId), 'read')
+    try {
+      const { events } = await stored.read()
+      expect(events.filter(event => event.type === 'user/message')).toMatchObject([
+        { data: { id: first.messageId, content: params.prompt } },
+      ])
+      expect(events.some(event => event.type === 'turn/end')).toBe(false)
+    } finally {
+      await stored.close()
+    }
+    await vi.waitFor(() => { expect(harness?.adapter.requests).toHaveLength(1) })
+    await client.request(m.session.close, { sessionId })
+    await client.request(m.session.resume, { sessionId, cwd: process.cwd() })
+    await expect(client.request(m.session.prompt, {
+      ...params, prompt: [{ type: 'text', text: 'do not insert this' }],
+    })).resolves.toEqual(first)
+    expect(harness.adapter.requests).toHaveLength(1)
   })
 
   it('records the canonical workspace directory in the Session header', async () => {
