@@ -367,6 +367,36 @@ describe('forgePanel.follow', () => {
     expect(follower.states.at(-1)).toMatchObject({ directory: outside, repository: null, readiness: null })
   })
 
+  it('waits for directory access listeners before inspecting the new checkout', async () => {
+    const { repo } = await project()
+    const linked = join(repo, '.agents', 'worktrees', 'feat')
+    await git(repo, 'worktree', 'add', '-b', 'feat', linked)
+    const opened = await open(repo, {}, { worktrees: true })
+    const follower = reader(opened)
+    await follower.until(ready)
+    const entered: PromiseWithResolvers<void> = Promise.withResolvers()
+    const release: PromiseWithResolvers<void> = Promise.withResolvers()
+    opened.ctx.on('working-directory/access', async (_request, next) => {
+      const directory = await next()
+      entered.resolve()
+      await release.promise
+      return directory
+    })
+    const before = opened.sandbox.calls.length
+    const moving = opened.ctx.workingDirectory.set(opened.agent, linked)
+    try {
+      await entered.promise
+      await follower.next(state => state.directory === linked && state.checkout.state === 'pending')
+      await settle()
+      expect(opened.sandbox.calls).toHaveLength(before)
+    } finally {
+      release.resolve()
+      await moving
+    }
+    const moved = await follower.until(state => state.directory === linked && state.checkout.state === 'ready')
+    expect(moved.worktree.blocker).toBeNull()
+  })
+
   it('drops an inspection for a directory the Session left and inspects the new one', async () => {
     const { repo } = await project()
     const linked = join(repo, '.agents', 'worktrees', 'feat')
