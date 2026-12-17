@@ -336,6 +336,11 @@ export class SessionPanel {
 
   private async inspectOnce(): Promise<void> {
     const directory = this.current.directory
+    const obsolete = (): boolean => this.lifetime.signal.aborted || this.current.directory !== directory
+    // The root event commits inside working-directory/access. A listener may still be
+    // verifying the linked checkout's shared Git directory and installing its grant.
+    await this.ctx.workingDirectory.whenSettled(this.session)
+    if (obsolete()) return
     let checkout: ForgeCheckoutState
     let repository: ForgeRepository | null = null
     let blocker: ForgeWorktreeBlocker | null = null
@@ -363,7 +368,7 @@ export class SessionPanel {
     } catch (_worktreeUnreadable) {
       // Without an answer from the filesystem or Git the panel offers no restoration.
     }
-    if (this.lifetime.signal.aborted || this.current.directory !== directory) return
+    if (obsolete()) return
     this.blocker = blocker
     this.missing = missing
     const sameHost = repository !== null && this.current.repository !== null && hostOf(repository) === hostOf(this.current.repository)

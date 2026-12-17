@@ -6275,6 +6275,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the directory of the last Host move, the original project before any, or the deployment default when none is recorded.',
       },
       {
+        signature: 'whenSettled(session: Session): Promise<void>',
+        description: 'Wait for the directory accesses already queued for a Session, including listeners that update policy after a root change. For asynchronous observers only. An access listener cannot wait on its own operation.',
+        parameters: [{ name: 'session', description: 'Session whose committed directory will be inspected.' }],
+        returns: 'resolves once the queued accesses settle, including rejected accesses.',
+      },
+      {
         signature: 'host(session: Session): { readonly id: string; readonly cwd: string } | undefined',
         description: 'Read the execution host the Session\'s last `workspace-root/change` selected, without I/O. Project discovery that follows the Agent\'s tool calls reads its files there instead of in get.',
         parameters: [{ name: 'session', description: 'Session whose selection is requested.' }],

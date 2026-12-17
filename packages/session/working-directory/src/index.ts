@@ -165,6 +165,17 @@ export class WorkingDirectoryService extends Service {
   }
 
   /**
+   * Wait for the directory accesses already queued for a Session, including listeners that update
+   * policy after a root change. For asynchronous observers only. An access listener cannot wait on
+   * its own operation.
+   * @param session - Session whose committed directory will be inspected.
+   * @returns resolves once the queued accesses settle, including rejected accesses.
+   */
+  whenSettled(session: Session): Promise<void> {
+    return this.pending.get(session) ?? Promise.resolve()
+  }
+
+  /**
    * Read the execution host the Session's last `workspace-root/change` selected, without I/O. Project
    * discovery that follows the Agent's tool calls reads its files there instead of in {@link get}.
    * @param session - Session whose selection is requested.
