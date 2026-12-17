@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-acp` 让受信程序通过标准 [ACP](https://agentclientprotocol.com) 自动操作持久 DeepSeek Harness agent：创建或恢复会话、选择模型与推理强度、挂载 MCP 服务器、提交或取消工作、接收语义更新，并独立关闭会话。进程外 subagent、测试运行器与脚本化控制器适合选择它；它刻意不提供 DSH 专用呈现数据与交互式 UI 功能。持久化支持跨进程重启列出、恢复与关闭会话，但不支持删除、fork、transcript（文本记录）回放与附加目录。运行 `pnpm dsh --profile acp` 可启动服务器；仓库客户端使用 `dsh-subagent-acp`。
+`dsh-acp` 让受信程序通过标准 [ACP](https://agentclientprotocol.com) 自动操作持久 DeepSeek Harness agent：创建或恢复会话、选择模型与推理强度、挂载 MCP 服务器、提交或取消工作、接收语义更新，并独立关闭会话。进程外 subagent、测试运行器与脚本化控制器适合选择它；它刻意不提供 DSH 专用呈现数据与交互式 UI 功能。ACP v1 支持跨进程重启列出、恢复与关闭持久会话。选择启用 ACP v2 预览后，也可从头回放文本对话。运行 `pnpm dsh --profile acp` 可启动服务器；仓库客户端使用 `dsh-subagent-acp`。
 
 ## 目录
 
@@ -29,7 +29,7 @@ kind: "package-reference"
 
 ### 何时选择
 
-当自动化应拥有交互时选择它：管理持久会话、工具、模型选择与权限的进程外 subagent、测试运行器或脚本化控制器。当人类需要 DSH 专用呈现卡片、计划、标题、todo、终端视图或 elicitation 时请避开；本服务器刻意只提供标准 ACP v1 界面。
+当自动化应拥有交互时选择它：管理持久会话、工具、模型选择与权限的进程外 subagent、测试运行器或脚本化控制器。当人类需要 DSH 专用呈现卡片、计划、标题、todo、终端视图或 elicitation 时请避开。服务器默认使用 ACP v1。
 
 ### 最小配置
 
@@ -47,6 +47,24 @@ kind: "package-reference"
 | `provider` | — | 每个会话 agent 的提供方路由 |
 | `model` | — | 每个会话 agent 的模型 |
 | `sessionListPageSize` | `100` | 单页 `session/list` 返回的最大摘要数量 |
+| `protocolV2` | `false` | 在 ACP v1 之外启用面向文本的 ACP v2 预览版协商 |
+| `cursorSigningKeyFile` | — | 启用原生 ACP v2 游标的持久存储绝对路径 |
+
+v2 预览版接受文本和资源链接。含资源链接的提示词会在原生用户消息中同时保存原有顺序的类型化内容块和发给模型的文本。模型文本将链接保留为 URI 引用。使用相同幂等键重试时，只有请求中的类型化内容块与存档完全匹配，桥接才会返回原消息 ID。旧记录仅凭已存文本仍可确认文本重试。如果存档只有类型化提示词的入队记录，尚未提交用户消息，则返回 `dsh_prompt_dispatch_unknown`，并阻止重复入队。初始化响应在 `_meta["nymph.ai/fabric"]` 下声明 `keyedTextPrompts` 和 `keyedResourceLinkPrompts`。为 `session/resume` 传入 `replayFrom: { "type": "start" }` 会回放对话和工具更新。图像提示词和客户端 MCP 配置不属于本次 v2 预览范围。
+
+已记录的工具调用显示为等待中。关联的结果提供成功、失败或取消状态，以及已记录的输出。ACP 工具 ID 对应原生调用序号，提供方的工具 ID 记录在 `_meta["nymph.ai/fabric"].nativeToolCallId` 中。实时更新和历史回放使用相同的 ID。缺少关联结果的工具记录保留等待状态。结果附件缺失时，仍会提供状态和可用输出，并在元数据中设置 `toolOutputPartial`。
+
+工具调用正在等待 ACP 审批时会声明 `capabilities.cancel`。`tool_call/cancel` 撤回该调用的权限请求，原生工具结束且工具本体不会执行。原生取消也会撤回发出的权限请求。审批结束时桥接会移除此调用的取消能力，工具开始执行后此方法不可用。
+
+v2 预览版同时声明 `_meta.steering.supported` 和 `_meta["nymph.ai/fabric"].keyedTextSteering`。通过 `_session/steering` 发送文本或资源链接时，可在 `_meta.steering` 中提供 `idempotencyKey` 和 `idleBehavior: "promptRequired"`。输入只会加入当前轮次，并在原生消息持久化后返回回执。空闲时返回 `promptRequired`，不会启动新轮次。重启后可重用已持久化的回执。
+
+配置 `cursorSigningKeyFile` 后，v2 bridge 会在每条保留且未调用工具的助手消息之后公布签名游标。`session/fork` 复制截至该消息的原生事件前缀。使用 `replayFrom: { "type": "_fabric_cursor", "cursorId": "…" }` 可回放已分离会话的后续记录。在末尾恢复时仍会发出 `replay_complete`，但不回放历史。其他锚点类型、无效游标或跨会话游标会返回 `-32602`。
+
+显式 v2 回放会恢复只读的一级子会话关联。选中的本地子会话必须已经结束，且父会话目录和子会话头部都确认其归属。桥接先公布子会话，再回放它自己保存的用户和助手消息，并为它发送独立的 `replay_complete`。子回放不包含继承的分叉历史和运行时生成的委派上下文。如果选中的子会话缺失或归属不匹配，桥接会在回放开始前返回 `dsh_child_history_unavailable`。
+
+进程内直属子会话正在运行原生轮次时，其父级关联会公布 `capabilities.cancel`。向该子会话 ID 发送 `session/cancel` 会中断这一个轮次。只有同一轮次记录了祖先中断，且子会话已经空闲，桥接才报告已取消的空闲状态。子会话空闲后收回该能力。已分离的根会话和历史回放均不提供实时控制。
+
+ACP v2 在前一个提示词及其后代完成期间，按到达顺序暂存新的提示词请求。已有持久化回执的幂等重试可以在前台任务运行时返回。取消或关闭父会话会以 `-32800` 拒绝尚未插入的暂存请求。关闭会等待该父会话的原生后代停止并写入持久存储，然后才响应。
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-acp)是每个受支持字段及其 JSDoc 的穷尽式真源。
 
@@ -74,6 +92,8 @@ kind: "package-reference"
 | `session/request_permission` | 带一次性允许／拒绝选项的权限提示；你的客户端可以自动回答。 |
 
 会话列表和恢复允许普通 fork，包括含有 `parentSession` 的历史日志；`origin: subagent` 仍被排除。
+
+对于 ACP v2，运维人员可以通过 `channelReplyMcp` 配置 `world-mcp-channel-reply` 可执行文件的绝对路径和已认证的 fabd 套接字。客户端可以在 `session/resume` 时挂载这一个 stdio 服务器，提供配置的套接字、恢复的会话、来源和事件作为参数，并设置委托回复密钥及 owner hello 标记。原生 Agent 持有 MCP 工具直到会话关闭。每次投递仍需要获得授权的事件回复路由。
 
 受管理后代运行期间、它们的结果触发根 Agent 后续轮次期间，以及已提交输出仍在交付期间，提示词保持进行中。输出交付期间接受的根 Agent 工作会加入同一活动区间，并在该区间完成后结算。最终结果包含最新根轮次的停止原因与所有助手输出交付错误；只有原始提示词轮次固定使用接受时捕获的模型选择。取消会停止调用时已有的根 Agent 活动，并等待该活动及其已排队输出完成。之后到达的子 Agent 消息可以启动自主工作，但不会延迟取消响应；会话仍可接受后续提示词。收件箱消息处于停放状态的空闲后代继续驻留，但不延迟提示词完成。关闭会话还会释放其后代。
 

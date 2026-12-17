@@ -29,8 +29,22 @@ export interface AcpConfig {
   model?: string
   /** Maximum summaries returned by one session/list page. */
   sessionListPageSize?: number
+  /** Opt in to the text-focused ACP v2 preview alongside ACP v1. */
+  protocolV2?: boolean
+  /** Absolute persistent signing key path to enable native ACP v2 cursors. */
+  cursorSigningKeyFile?: string
+  /** Operator-pinned native stdio channel-reply helper and socket for ACP v2 resume. */
+  channelReplyMcp?: ChannelReplyMcp | undefined
   /** Runtime-only transport override; production uses stdio. */
   stream?: Stream
+}
+
+/** Local operator configuration for the delegated reply transport. */
+export interface ChannelReplyMcp {
+  /** Absolute path to the world-mcp-channel-reply executable. */
+  command: string
+  /** Absolute path to the authenticated fabd socket. */
+  socket: string
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-acp -->
